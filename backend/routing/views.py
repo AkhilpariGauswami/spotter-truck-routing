@@ -12,7 +12,7 @@ from .serializers import (
     RouteAnalyzeRequestSerializer,
     RouteAnalyzeResponseSerializer,
 )
-from .services import analyzer, geocoding, routing_api
+from .services import analyzer, geocoding, routing_api, weather
 
 
 def _resolve_endpoint_location(
@@ -111,6 +111,11 @@ class RouteAnalyzeView(APIView):
             return Response(
                 {"detail": str(exc)},
                 status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except weather.WeatherError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
         response_serializer = RouteAnalyzeResponseSerializer(analysis)

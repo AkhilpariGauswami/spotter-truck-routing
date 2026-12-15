@@ -113,6 +113,14 @@ class RiskSummarySerializer(serializers.Serializer):
     weighted_score = serializers.FloatField()
     rank = serializers.IntegerField()
     recommended = serializers.BooleanField()
+    max_risk_level = serializers.CharField(required=False)
+    average_risk_score = serializers.FloatField(required=False)
+    miles_by_risk = serializers.DictField(
+        child=serializers.FloatField(), required=False
+    )
+    has_no_travel = serializers.BooleanField(required=False)
+    is_recommended = serializers.BooleanField(required=False)
+    recommendation_reason = serializers.CharField(required=False)
 
 
 class GeoJSONLineStringSerializer(serializers.Serializer):
@@ -147,5 +155,7 @@ class RouteAnalyzeResponseSerializer(serializers.Serializer):
     departure_time = serializers.DateTimeField(default_timezone=timezone.utc)
     load_weight_lbs = serializers.FloatField()
     sample_interval_miles = serializers.IntegerField()
+    recommended_route_id = serializers.CharField(allow_null=True, required=False)
+    all_routes_unsafe = serializers.BooleanField(required=False)
     routes = AnalyzedRouteSerializer(many=True)
     heatmap = serializers.DictField()

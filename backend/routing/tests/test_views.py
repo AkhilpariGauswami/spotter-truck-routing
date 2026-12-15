@@ -1,10 +1,89 @@
 """API endpoint integration tests using Django/DRF test client."""
 
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
+import httpx
 from django.core.cache import cache
 from django.test import TestCase
 from rest_framework.test import APIClient
+
+
+def _build_open_meteo_response(
+    lat_count: int,
+    base_dt: datetime,
+    hours: int = 56,
+    wind_mph: float = 0.0,
+    rain: float = 0.0,
+    showers: float = 0.0,
+    snowfall: float = 0.0,
+) -> MagicMock:
+    times = [
+        (base_dt + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(hours)
+    ]
+    items = [
+        {
+            "hourly_units": {"snowfall": "inch"},
+            "hourly": {
+                "time": times,
+                "wind_speed_10m": [wind_mph] * hours,
+                "rain": [rain] * hours,
+                "showers": [showers] * hours,
+                "snowfall": [snowfall] * hours,
+            },
+        }
+        for _ in range(lat_count)
+    ]
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = items[0] if lat_count == 1 else items
+    return resp
+
+
+def _osrm_three_routes_mock() -> MagicMock:
+    osrm_resp = MagicMock()
+    osrm_resp.raise_for_status.return_value = None
+    osrm_resp.json.return_value = {
+        "code": "Ok",
+        "routes": [
+            {
+                "distance": 160934.4,  # 100 miles
+                "duration": 5400.0,  # 90 minutes
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-87.6298, 41.8781], [-89.0, 41.5]],
+                },
+                "legs": [{"summary": "I-80 W"}],
+            },
+            {
+                "distance": 177027.84,  # 110 miles
+                "duration": 6000.0,  # 100 minutes
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [-87.6298, 41.8781],
+                        [-88.3, 42.2],
+                        [-89.0, 41.5],
+                    ],
+                },
+                "legs": [{"summary": "US-20 W"}],
+            },
+            {
+                "distance": 185074.56,  # 115 miles
+                "duration": 6300.0,  # 105 minutes
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [-87.6298, 41.8781],
+                        [-88.3, 40.9],
+                        [-89.0, 41.5],
+                    ],
+                },
+                "legs": [{"summary": "I-88 W"}],
+            },
+        ],
+    }
+    return osrm_resp
 
 
 class ApiEndpointsTests(TestCase):
@@ -13,6 +92,7 @@ class ApiEndpointsTests(TestCase):
     def setUp(self) -> None:
         cache.clear()
         self.client = APIClient()
+        self.base_dt = datetime(2026, 12, 15, 14, 0, tzinfo=timezone.utc)
 
     def test_health_endpoint(self) -> None:
         response = self.client.get("/api/health/")
@@ -62,53 +142,22 @@ class ApiEndpointsTests(TestCase):
         self.assertEqual(cached.status_code, 200)
         self.assertEqual(mock_get.call_count, 1)
 
-    @patch("routing.services.routing_api.httpx.get")
+    @patch("httpx.get")
     def test_analyze_routes_with_coords_and_validation(
-        self, mock_osrm_get: MagicMock
+        self, mock_httpx_get: MagicMock
     ) -> None:
-        osrm_resp = MagicMock()
-        osrm_resp.raise_for_status.return_value = None
-        osrm_resp.json.return_value = {
-            "code": "Ok",
-            "routes": [
-                {
-                    "distance": 160934.4,  # 100 miles
-                    "duration": 5400.0,  # 90 minutes
-                    "geometry": {
-                        "type": "LineString",
-                        "coordinates": [[-87.6298, 41.8781], [-89.0, 41.5]],
-                    },
-                    "legs": [{"summary": "I-80 W"}],
-                },
-                {
-                    "distance": 177027.84,  # 110 miles
-                    "duration": 6000.0,
-                    "geometry": {
-                        "type": "LineString",
-                        "coordinates": [
-                            [-87.6298, 41.8781],
-                            [-88.3, 42.2],
-                            [-89.0, 41.5],
-                        ],
-                    },
-                    "legs": [{"summary": "US-20 W"}],
-                },
-                {
-                    "distance": 185074.56,  # 115 miles
-                    "duration": 6300.0,
-                    "geometry": {
-                        "type": "LineString",
-                        "coordinates": [
-                            [-87.6298, 41.8781],
-                            [-88.3, 40.9],
-                            [-89.0, 41.5],
-                        ],
-                    },
-                    "legs": [{"summary": "I-88 W"}],
-                },
-            ],
-        }
-        mock_osrm_get.return_value = osrm_resp
+        osrm_resp = _osrm_three_routes_mock()
+
+        def dispatch(url: str, **kwargs):
+            if "open-meteo.com" in url:
+                return _build_open_meteo_response(
+                    lat_count=len(kwargs["params"]["latitude"].split(",")),
+                    base_dt=self.base_dt,
+                    wind_mph=0.0,
+                )
+            return osrm_resp
+
+        mock_httpx_get.side_effect = dispatch
 
         payload = {
             "origin_coords": {"lat": 41.8781, "lon": -87.6298, "label": "Chicago, IL"},
@@ -121,7 +170,11 @@ class ApiEndpointsTests(TestCase):
         self.assertEqual(response.status_code, 200)
 
         body = response.json()
-        self.assertEqual(body["heatmap"], {"hours": []})
+        self.assertFalse(body["all_routes_unsafe"])
+        self.assertEqual(body["recommended_route_id"], "route_1")
+        self.assertEqual(body["heatmap"]["base_time"], "2026-12-15T14:00:00Z")
+        self.assertEqual(len(body["heatmap"]["hours"]), 48)
+        self.assertEqual(len(body["heatmap"]["hours"][0]["points"]), 36)
         self.assertEqual(len(body["routes"]), 3)
 
         route1 = body["routes"][0]
@@ -129,8 +182,13 @@ class ApiEndpointsTests(TestCase):
         self.assertAlmostEqual(route1["duration_minutes"], 90.0, places=3)
         self.assertEqual(len(route1["checkpoints"]), 5)  # 0, 25, 50, 75, 100
         self.assertEqual(route1["checkpoints"][0]["weather"]["wind_mph"], 0.0)
+        self.assertEqual(route1["checkpoints"][0]["weather"]["source"], "open-meteo")
         self.assertEqual(route1["checkpoints"][0]["risk"]["level"], "Low")
         self.assertEqual(route1["checkpoints"][0]["risk"]["dominant_factor"], "none")
+        self.assertTrue(route1["risk_summary"]["recommended"])
+        self.assertTrue(route1["risk_summary"]["is_recommended"])
+        self.assertEqual(route1["risk_summary"]["max_risk_level"], "Low")
+        self.assertIn("Low", route1["risk_summary"]["miles_by_risk"])
         self.assertAlmostEqual(
             sum(cp["segment_miles"] for cp in route1["checkpoints"]),
             100.0,
@@ -223,6 +281,12 @@ class ApiEndpointsTests(TestCase):
             if "photon.komoot.io" in url:
                 q = kwargs["params"]["q"]
                 return chi_resp if "Chicago" in q else dsm_resp
+            if "open-meteo.com" in url:
+                lat_count = len(kwargs["params"]["latitude"].split(","))
+                return _build_open_meteo_response(
+                    lat_count=lat_count,
+                    base_dt=self.base_dt,
+                )
             return osrm_resp
 
         mock_httpx_get.side_effect = dispatch
@@ -243,3 +307,154 @@ class ApiEndpointsTests(TestCase):
         self.assertEqual(body["origin"]["label"], "Chicago, Illinois")
         self.assertEqual(body["destination"]["label"], "Des Moines, Iowa")
         self.assertEqual(len(body["routes"]), 3)
+        self.assertEqual(len(body["heatmap"]["hours"]), 48)
+
+    @patch("httpx.get")
+    def test_analyze_routes_returns_503_on_open_meteo_failure(
+        self, mock_httpx_get: MagicMock
+    ) -> None:
+        osrm_resp = _osrm_three_routes_mock()
+
+        def dispatch(url: str, **kwargs):
+            if "open-meteo.com" in url:
+                raise httpx.ConnectTimeout("Open-Meteo unreachable")
+            return osrm_resp
+
+        mock_httpx_get.side_effect = dispatch
+
+        response = self.client.post(
+            "/api/routes/analyze/",
+            {
+                "origin_coords": {"lat": 41.8781, "lon": -87.6298},
+                "destination_coords": {"lat": 41.5, "lon": -89.0},
+                "departure_time": "2026-12-15T14:00:00Z",
+                "load_weight_lbs": 30000,
+                "sample_interval_miles": 50,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("detail", response.json())
+
+    @patch("httpx.get")
+    def test_analyze_routes_ranks_safer_alternate_route_above_stormy_direct(
+        self, mock_httpx_get: MagicMock
+    ) -> None:
+        osrm_resp = _osrm_three_routes_mock()
+
+        def dispatch(url: str, **kwargs):
+            if "open-meteo.com" not in url:
+                return osrm_resp
+            lats = [float(x) for x in kwargs["params"]["latitude"].split(",")]
+            lons = [float(x) for x in kwargs["params"]["longitude"].split(",")]
+            times = [
+                (self.base_dt + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M")
+                for h in range(56)
+            ]
+            items = []
+            for lat, lon in zip(lats, lons):
+                # Storm sits on Route 1 midpoint (~41.69, -88.31) and Route 3 south (<=41.45);
+                # northern detour Route 2 (via 42.2) remains calm end-to-end.
+                in_storm = (
+                    41.65 <= lat <= 41.75 and -88.60 <= lon <= -88.00
+                ) or lat <= 41.45
+                wind = 48.0 if in_storm else 10.0
+                items.append(
+                    {
+                        "hourly_units": {"snowfall": "inch"},
+                        "hourly": {
+                            "time": times,
+                            "wind_speed_10m": [wind] * 56,
+                            "rain": [0.0] * 56,
+                            "showers": [0.0] * 56,
+                            "snowfall": [0.0] * 56,
+                        },
+                    }
+                )
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = items[0] if len(items) == 1 else items
+            return resp
+
+        mock_httpx_get.side_effect = dispatch
+
+        response = self.client.post(
+            "/api/routes/analyze/",
+            {
+                "origin_coords": {"lat": 41.8781, "lon": -87.6298},
+                "destination_coords": {"lat": 41.5, "lon": -89.0},
+                "departure_time": "2026-12-15T14:00:00Z",
+                "load_weight_lbs": 35000,
+                "sample_interval_miles": 25,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        # Route 2 (north via 42.2) avoids the No Travel midpoint on routes 1 & 3.
+        self.assertFalse(body["all_routes_unsafe"])
+        self.assertEqual(body["recommended_route_id"], "route_2")
+        self.assertEqual(body["routes"][0]["route_id"], "route_2")
+        self.assertTrue(body["routes"][0]["risk_summary"]["is_recommended"])
+        self.assertEqual(body["routes"][0]["risk_summary"]["rank"], 1)
+
+    @patch("httpx.get")
+    def test_analyze_routes_all_unsafe_sets_recommended_none(
+        self, mock_httpx_get: MagicMock
+    ) -> None:
+        osrm_resp = _osrm_three_routes_mock()
+
+        def dispatch(url: str, **kwargs):
+            if "open-meteo.com" in url:
+                return _build_open_meteo_response(
+                    lat_count=len(kwargs["params"]["latitude"].split(",")),
+                    base_dt=self.base_dt,
+                    wind_mph=60.0,
+                )
+            return osrm_resp
+
+        mock_httpx_get.side_effect = dispatch
+
+        response = self.client.post(
+            "/api/routes/analyze/",
+            {
+                "origin_coords": {"lat": 41.8781, "lon": -87.6298},
+                "destination_coords": {"lat": 41.5, "lon": -89.0},
+                "departure_time": "2026-12-15T14:00:00Z",
+                "load_weight_lbs": 30000,
+                "sample_interval_miles": 50,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body["all_routes_unsafe"])
+        self.assertIsNone(body["recommended_route_id"])
+        for route in body["routes"]:
+            self.assertFalse(route["risk_summary"]["is_recommended"])
+            self.assertFalse(route["risk_summary"]["recommended"])
+            self.assertTrue(route["risk_summary"]["has_no_travel"])
+            self.assertIn("Unsafe:", route["risk_summary"]["recommendation_reason"])
+
+    @patch("routing.services.routing_api.httpx.get")
+    def test_day1_stub_injection_still_serializes_cleanly(
+        self, mock_osrm_get: MagicMock
+    ) -> None:
+        from routing.serializers import RouteAnalyzeResponseSerializer
+        from routing.services import analyzer
+
+        mock_osrm_get.return_value = _osrm_three_routes_mock()
+        result = analyzer.analyze_routes(
+            origin={"label": "Chicago, IL", "lat": 41.8781, "lon": -87.6298},
+            destination={"label": "Princeton, IL", "lat": 41.5, "lon": -89.0},
+            departure_time=self.base_dt,
+            load_weight_lbs=30000,
+            sample_interval_miles=50,
+            weather_provider=analyzer.stub_weather_provider,
+            route_ranker=analyzer.stub_route_ranker,
+            heatmap_builder=analyzer.stub_heatmap_builder,
+        )
+        serialized = RouteAnalyzeResponseSerializer(result).data
+        self.assertEqual(serialized["heatmap"], {"hours": []})
+        self.assertEqual(serialized["recommended_route_id"], "route_1")
+        self.assertFalse(serialized["all_routes_unsafe"])
