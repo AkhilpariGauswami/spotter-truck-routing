@@ -1,4 +1,4 @@
-"""Unit tests for batched Open-Meteo client, caching, units, and ETA alignment."""
+"""Unit tests for batched Open-Meteo client, retries, caching, units, and ETA alignment."""
 
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
@@ -8,6 +8,9 @@ from django.core.cache import cache
 from django.test import SimpleTestCase
 
 from routing.services.weather import (
+    INTER_BATCH_DELAY_SECONDS,
+    TIMEOUT_SECONDS,
+    USER_AGENT,
     WeatherError,
     align_eta_to_hour_index,
     clamp_forecast_dates,
@@ -45,13 +48,36 @@ def _hourly_block(
 
 def _mock_response(payload: dict | list) -> MagicMock:
     resp = MagicMock()
+    resp.status_code = 200
     resp.raise_for_status.return_value = None
     resp.json.return_value = payload
     return resp
 
 
+def _http_status_error(
+    status_code: int,
+    payload: dict | None = None,
+    url: str = "https://api.open-meteo.com/v1/forecast",
+) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", url)
+    if payload is not None:
+        response = httpx.Response(status_code, json=payload, request=request)
+    else:
+        response = httpx.Response(status_code, request=request)
+    return httpx.HTTPStatusError(
+        f"HTTP {status_code}",
+        request=request,
+        response=response,
+    )
+
+
+def _client_get_mock(mock_client_cls: MagicMock) -> MagicMock:
+    """Return the MagicMock representing httpx.Client().__enter__().get."""
+    return mock_client_cls.return_value.__enter__.return_value.get
+
+
 class WeatherServiceTests(SimpleTestCase):
-    """Verify Open-Meteo batching, rounding, caching, units, and ETA alignment."""
+    """Verify Open-Meteo batching, retries, rounding, caching, units, and ETA alignment."""
 
     def setUp(self) -> None:
         cache.clear()
@@ -116,11 +142,12 @@ class WeatherServiceTests(SimpleTestCase):
             2,
         )
 
-    @patch("routing.services.weather.httpx.get")
+    @patch("routing.services.weather.httpx.Client")
     def test_single_location_dict_and_unit_conversions(
-        self, mock_get: MagicMock
+        self, mock_client_cls: MagicMock
     ) -> None:
         # 1 unique coordinate -> Open-Meteo returns a dict (not a list), and snowfall in cm.
+        mock_get = _client_get_mock(mock_client_cls)
         mock_get.return_value = _mock_response(
             _hourly_block(
                 times=["2026-12-15T14:00", "2026-12-15T15:00"],
@@ -152,6 +179,8 @@ class WeatherServiceTests(SimpleTestCase):
 
         samples = fetch_weather_for_checkpoints(checkpoints)
 
+        self.assertEqual(mock_client_cls.call_count, 1)
+        self.assertEqual(mock_client_cls.call_args.kwargs["timeout"], TIMEOUT_SECONDS)
         self.assertEqual(mock_get.call_count, 1)
         params = mock_get.call_args.kwargs["params"]
         self.assertEqual(params["latitude"], "41.88")
@@ -159,6 +188,7 @@ class WeatherServiceTests(SimpleTestCase):
         self.assertEqual(params["wind_speed_unit"], "mph")
         self.assertEqual(params["precipitation_unit"], "inch")
         self.assertEqual(params["timezone"], "UTC")
+        self.assertEqual(mock_get.call_args.kwargs["headers"]["User-Agent"], USER_AGENT)
 
         self.assertEqual(len(samples), 2)
         self.assertAlmostEqual(samples[0]["wind_mph"], 22.5)
@@ -175,12 +205,14 @@ class WeatherServiceTests(SimpleTestCase):
         self.assertEqual(cached_samples, samples)
         self.assertEqual(mock_get.call_count, 1)
 
-    @patch("routing.services.weather.httpx.get")
-    def test_chunks_coordinates_into_batches_of_at_most_50(
-        self, mock_get: MagicMock
+    @patch("routing.services.weather.time.sleep")
+    @patch("routing.services.weather.httpx.Client")
+    def test_chunks_coordinates_into_batches_of_at_most_50_with_pause(
+        self, mock_client_cls: MagicMock, mock_sleep: MagicMock
     ) -> None:
         # 120 unique rounded coordinates -> batches of 50, 50, and 20.
         coords = [(40.0 + i * 0.05, -90.0 - i * 0.05) for i in range(120)]
+        mock_get = _client_get_mock(mock_client_cls)
 
         def build_batch_resp(url: str, **kwargs):
             lat_count = len(kwargs["params"]["latitude"].split(","))
@@ -204,12 +236,17 @@ class WeatherServiceTests(SimpleTestCase):
         )
 
         self.assertEqual(len(forecasts), 120)
+        self.assertEqual(mock_client_cls.call_count, 1)
         self.assertEqual(mock_get.call_count, 3)
         batch_sizes = [
             len(call.kwargs["params"]["latitude"].split(","))
             for call in mock_get.call_args_list
         ]
         self.assertEqual(batch_sizes, [50, 50, 20])
+        self.assertEqual(
+            [call.args[0] for call in mock_sleep.call_args_list],
+            [INTER_BATCH_DELAY_SECONDS, INTER_BATCH_DELAY_SECONDS],
+        )
 
         # Calling again for 10 of those + 1 new coordinate only requests the 1 cache miss.
         extra_coords = coords[:10] + [(35.12, -80.44)]
@@ -223,24 +260,108 @@ class WeatherServiceTests(SimpleTestCase):
         self.assertEqual(
             mock_get.call_args_list[3].kwargs["params"]["latitude"], "35.12"
         )
+        # Single batch -> no inter-batch sleep added.
+        self.assertEqual(mock_sleep.call_count, 2)
 
-    @patch("routing.services.weather.httpx.get")
-    def test_timeout_or_error_raises_weather_error(self, mock_get: MagicMock) -> None:
+    @patch("routing.services.weather.time.sleep")
+    @patch("routing.services.weather.httpx.Client")
+    def test_retries_with_exponential_backoff_on_429_and_503_per_chunk(
+        self, mock_client_cls: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        coords = [(40.0 + i * 0.05, -90.0 - i * 0.05) for i in range(60)]
+        mock_get = _client_get_mock(mock_client_cls)
+
+        def make_batch(count: int) -> MagicMock:
+            return _mock_response(
+                [
+                    _hourly_block(["2026-12-15T14:00"], [15.0], [0.0], [0.0], [0.0])
+                    for _ in range(count)
+                ]
+            )
+
+        mock_get.side_effect = [
+            _http_status_error(429, {"error": True, "reason": "Minutely limit exceeded"}),
+            _http_status_error(503),
+            make_batch(50),
+            httpx.ReadTimeout("Chunk 2 timeout"),
+            make_batch(10),
+        ]
+
+        forecasts = fetch_hourly_forecasts(
+            coords,
+            start_time=self.base_time,
+            end_time=self.base_time,
+        )
+
+        self.assertEqual(len(forecasts), 60)
+        self.assertEqual(mock_get.call_count, 5)
+        self.assertEqual(
+            [call.args[0] for call in mock_sleep.call_args_list],
+            [0.5, 1.0, INTER_BATCH_DELAY_SECONDS, 0.5],
+        )
+
+    @patch("routing.services.weather.time.sleep")
+    @patch("routing.services.weather.httpx.Client")
+    def test_timeout_or_error_raises_weather_error_with_upstream_detail(
+        self, mock_client_cls: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        mock_get = _client_get_mock(mock_client_cls)
         mock_get.side_effect = httpx.ReadTimeout("Open-Meteo timed out")
-        with self.assertRaises(WeatherError):
+        with self.assertRaises(WeatherError) as timeout_ctx:
             fetch_hourly_forecasts(
                 [(41.88, -87.63)],
                 start_time=self.base_time,
                 end_time=self.base_time,
             )
+        self.assertEqual(mock_get.call_count, 3)
+        self.assertEqual(
+            [call.args[0] for call in mock_sleep.call_args_list],
+            [0.5, 1.0],
+        )
+        self.assertIn("ReadTimeout", str(timeout_ctx.exception))
+        self.assertIn("15.0s", str(timeout_ctx.exception))
+
+        mock_get.reset_mock()
+        mock_sleep.reset_mock()
+        mock_get.side_effect = _http_status_error(
+            429, {"error": True, "reason": "Hourly API request limit exceeded"}
+        )
+        with self.assertRaises(WeatherError) as rate_ctx:
+            fetch_hourly_forecasts(
+                [(41.90, -87.63)],
+                start_time=self.base_time,
+                end_time=self.base_time,
+            )
+        self.assertEqual(mock_get.call_count, 3)
+        self.assertIn("429", str(rate_ctx.exception))
+        self.assertIn("Too Many Requests", str(rate_ctx.exception))
+        self.assertIn("Hourly API request limit exceeded", str(rate_ctx.exception))
+
+        # Non-retryable 400 fails immediately without retries.
+        mock_get.reset_mock()
+        mock_sleep.reset_mock()
+        mock_get.side_effect = _http_status_error(
+            400, {"error": True, "reason": "Parameter out of range"}
+        )
+        with self.assertRaises(WeatherError) as bad_ctx:
+            fetch_hourly_forecasts(
+                [(41.91, -87.63)],
+                start_time=self.base_time,
+                end_time=self.base_time,
+            )
+        self.assertEqual(mock_get.call_count, 1)
+        mock_sleep.assert_not_called()
+        self.assertIn("400", str(bad_ctx.exception))
+        self.assertIn("Parameter out of range", str(bad_ctx.exception))
 
         mock_get.side_effect = None
         mock_get.return_value = _mock_response(
             {"error": True, "reason": "Invalid date range"}
         )
-        with self.assertRaises(WeatherError):
+        with self.assertRaises(WeatherError) as api_ctx:
             fetch_hourly_forecasts(
                 [(41.89, -87.63)],
                 start_time=self.base_time,
                 end_time=self.base_time,
             )
+        self.assertIn("Invalid date range", str(api_ctx.exception))

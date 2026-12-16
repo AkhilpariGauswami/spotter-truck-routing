@@ -8,9 +8,9 @@ A full-stack freight dispatch and corridor risk-analysis console built with **Dj
 
 | Service | URL | Notes |
 | --- | --- | --- |
-| **Live App (Vercel)** | `[INSERT_LINK]` | React + Vite + MapLibre GL SPA |
-| **Backend API Health (Render)** | `[INSERT_LINK]` | Should return `{"status": "ok"}` at `/api/health/` |
-| **Loom Walkthrough** | `[INSERT_LINK]` | End-to-end architecture & UI demo |
+| **Live App (Vercel)** | `[https://spotter-truck-routing-frontend-plum.vercel.app/]` | React + Vite + MapLibre GL SPA |
+| **Backend API Health (Render)** | `[https://spotter-truck-routing-ky71.onrender.com/api/health/]` | Should return `{"status": "ok"}` at `/api/health/` |
+| **Loom Walkthrough** | `[-]` | End-to-end architecture & UI demo |
 
 > **Cold-Start Note:** The Django API is deployed on **Render's free tier**, which spins down after 15 minutes of inactivity. The very first request after idle may take **~30–50 seconds** while the container wakes up; the frontend includes a 60-second request timeout and displays a cold-start hint after 5 seconds.
 

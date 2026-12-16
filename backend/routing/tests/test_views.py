@@ -214,9 +214,21 @@ class ApiEndpointsTests(TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertIn("detail", response.json())
 
+    def _wire_http_dispatch(
+        self,
+        mock_httpx_get: MagicMock,
+        mock_weather_client: MagicMock,
+        dispatch,
+    ) -> None:
+        mock_httpx_get.side_effect = dispatch
+        mock_weather_client.return_value.__enter__.return_value.get.side_effect = (
+            dispatch
+        )
+
+    @patch("routing.services.weather.httpx.Client")
     @patch("httpx.get")
     def test_analyze_routes_with_coords_and_validation(
-        self, mock_httpx_get: MagicMock
+        self, mock_httpx_get: MagicMock, mock_weather_client: MagicMock
     ) -> None:
         osrm_resp = _osrm_three_routes_mock()
 
@@ -229,7 +241,7 @@ class ApiEndpointsTests(TestCase):
                 )
             return osrm_resp
 
-        mock_httpx_get.side_effect = dispatch
+        self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch)
 
         payload = {
             "origin_coords": {"lat": 41.8781, "lon": -87.6298, "label": "Chicago, IL"},
@@ -279,9 +291,10 @@ class ApiEndpointsTests(TestCase):
             400,
         )
 
+    @patch("routing.services.weather.httpx.Client")
     @patch("httpx.get")
     def test_analyze_routes_resolves_text_origin_and_destination(
-        self, mock_httpx_get: MagicMock
+        self, mock_httpx_get: MagicMock, mock_weather_client: MagicMock
     ) -> None:
         chi_resp = MagicMock()
         chi_resp.raise_for_status.return_value = None
@@ -363,7 +376,7 @@ class ApiEndpointsTests(TestCase):
                 )
             return osrm_resp
 
-        mock_httpx_get.side_effect = dispatch
+        self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch)
 
         response = self.client.post(
             "/api/routes/analyze/",
@@ -383,18 +396,89 @@ class ApiEndpointsTests(TestCase):
         self.assertEqual(len(body["routes"]), 3)
         self.assertEqual(len(body["heatmap"]["hours"]), 48)
 
+    @patch("routing.services.weather.time.sleep")
+    @patch("routing.services.weather.httpx.Client")
     @patch("httpx.get")
-    def test_analyze_routes_returns_503_on_open_meteo_failure(
-        self, mock_httpx_get: MagicMock
+    def test_analyze_routes_returns_503_with_upstream_detail_on_open_meteo_failure(
+        self,
+        mock_httpx_get: MagicMock,
+        mock_weather_client: MagicMock,
+        _mock_sleep: MagicMock,
     ) -> None:
         osrm_resp = _osrm_three_routes_mock()
 
-        def dispatch(url: str, **kwargs):
+        def dispatch_timeout(url: str, **kwargs):
             if "open-meteo.com" in url:
                 raise httpx.ConnectTimeout("Open-Meteo unreachable")
             return osrm_resp
 
-        mock_httpx_get.side_effect = dispatch
+        self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch_timeout)
+
+        payload = {
+            "origin_coords": {"lat": 41.8781, "lon": -87.6298},
+            "destination_coords": {"lat": 41.5, "lon": -89.0},
+            "departure_time": "2026-12-15T14:00:00Z",
+            "load_weight_lbs": 30000,
+            "sample_interval_miles": 50,
+        }
+        response = self.client.post("/api/routes/analyze/", payload, format="json")
+        self.assertEqual(response.status_code, 503)
+        detail = response.json()["detail"]
+        self.assertIn("ConnectTimeout", detail)
+        self.assertIn("Open-Meteo unreachable", detail)
+
+        cache.clear()
+
+        def dispatch_429(url: str, **kwargs):
+            if "open-meteo.com" in url:
+                req = httpx.Request("GET", url)
+                resp = httpx.Response(
+                    429,
+                    json={"error": True, "reason": "Minutely API request limit exceeded"},
+                    request=req,
+                )
+                raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+            return osrm_resp
+
+        self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch_429)
+        rate_resp = self.client.post("/api/routes/analyze/", payload, format="json")
+        self.assertEqual(rate_resp.status_code, 503)
+        rate_detail = rate_resp.json()["detail"]
+        self.assertIn("429", rate_detail)
+        self.assertIn("Too Many Requests", rate_detail)
+        self.assertIn("Minutely API request limit exceeded", rate_detail)
+
+    @patch("routing.services.routing_api.time.sleep")
+    @patch("routing.services.weather.httpx.Client")
+    @patch("httpx.get")
+    def test_analyze_routes_succeeds_with_synthesized_detours_when_osrm_detour_fails(
+        self,
+        mock_httpx_get: MagicMock,
+        mock_weather_client: MagicMock,
+        _mock_sleep: MagicMock,
+    ) -> None:
+        primary_only = MagicMock()
+        primary_only.status_code = 200
+        primary_only.raise_for_status.return_value = None
+        primary_only.json.return_value = {
+            "code": "Ok",
+            "routes": [_osrm_three_routes_mock().json.return_value["routes"][0]],
+        }
+
+        def dispatch(url: str, **kwargs):
+            if "open-meteo.com" in url:
+                return _build_open_meteo_response(
+                    lat_count=len(kwargs["params"]["latitude"].split(",")),
+                    base_dt=self.base_dt,
+                    wind_mph=12.0,
+                )
+            if url.count(";") == 2:
+                req = httpx.Request("GET", url)
+                resp = httpx.Response(429, request=req)
+                raise httpx.HTTPStatusError("429", request=req, response=resp)
+            return primary_only
+
+        self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch)
 
         response = self.client.post(
             "/api/routes/analyze/",
@@ -403,16 +487,21 @@ class ApiEndpointsTests(TestCase):
                 "destination_coords": {"lat": 41.5, "lon": -89.0},
                 "departure_time": "2026-12-15T14:00:00Z",
                 "load_weight_lbs": 30000,
-                "sample_interval_miles": 50,
+                "sample_interval_miles": 25,
             },
             format="json",
         )
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("detail", response.json())
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(len(body["routes"]), 3)
+        self.assertEqual(len(body["heatmap"]["hours"]), 48)
+        detour_flags = sorted(r["is_detour_fallback"] for r in body["routes"])
+        self.assertEqual(detour_flags, [False, True, True])
 
+    @patch("routing.services.weather.httpx.Client")
     @patch("httpx.get")
     def test_analyze_routes_ranks_safer_alternate_route_above_stormy_direct(
-        self, mock_httpx_get: MagicMock
+        self, mock_httpx_get: MagicMock, mock_weather_client: MagicMock
     ) -> None:
         osrm_resp = _osrm_three_routes_mock()
 
@@ -450,7 +539,7 @@ class ApiEndpointsTests(TestCase):
             resp.json.return_value = items[0] if len(items) == 1 else items
             return resp
 
-        mock_httpx_get.side_effect = dispatch
+        self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch)
 
         response = self.client.post(
             "/api/routes/analyze/",
@@ -472,9 +561,10 @@ class ApiEndpointsTests(TestCase):
         self.assertTrue(body["routes"][0]["risk_summary"]["is_recommended"])
         self.assertEqual(body["routes"][0]["risk_summary"]["rank"], 1)
 
+    @patch("routing.services.weather.httpx.Client")
     @patch("httpx.get")
     def test_analyze_routes_all_unsafe_sets_recommended_none(
-        self, mock_httpx_get: MagicMock
+        self, mock_httpx_get: MagicMock, mock_weather_client: MagicMock
     ) -> None:
         osrm_resp = _osrm_three_routes_mock()
 
@@ -487,7 +577,7 @@ class ApiEndpointsTests(TestCase):
                 )
             return osrm_resp
 
-        mock_httpx_get.side_effect = dispatch
+        self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch)
 
         response = self.client.post(
             "/api/routes/analyze/",

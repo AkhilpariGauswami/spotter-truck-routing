@@ -78,11 +78,12 @@ class HeatmapTests(SimpleTestCase):
         self.assertEqual(grid[0], (34.0, -96.0))
         self.assertEqual(grid[-1], (46.0, -84.0))
 
-    @patch("routing.services.weather.httpx.get")
+    @patch("routing.services.weather.httpx.Client")
     def test_build_corridor_heatmap_single_batch_48_hours_and_load_escalation(
-        self, mock_get: MagicMock
+        self, mock_client_cls: MagicMock
     ) -> None:
         # 40 mph wind is High for 30,000 lbs, escalated to Severe for 45,000 lbs.
+        mock_get = mock_client_cls.return_value.__enter__.return_value.get
         mock_get.side_effect = _mock_open_meteo_for_48h(wind_val=40.0)
         routes = [
             {
@@ -103,7 +104,8 @@ class HeatmapTests(SimpleTestCase):
             load_weight_lbs=30000.0,
         )
 
-        # Single batched Open-Meteo call for all 36 grid points!
+        # Single batched Open-Meteo call for all 36 grid points using timeout=15.0!
+        self.assertEqual(mock_client_cls.call_args.kwargs["timeout"], 15.0)
         self.assertEqual(mock_get.call_count, 1)
         self.assertEqual(
             len(mock_get.call_args.kwargs["params"]["latitude"].split(",")),

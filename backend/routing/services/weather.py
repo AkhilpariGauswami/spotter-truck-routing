@@ -1,5 +1,7 @@
-"""Batched Open-Meteo weather client with LocMemCache caching and ETA alignment."""
+"""Batched Open-Meteo weather client with retries, LocMemCache caching, and ETA alignment."""
 
+import logging
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence, TypedDict
 
@@ -7,13 +9,19 @@ import httpx
 from django.core.cache import cache
 
 from . import sampler
+from .http_utils import UpstreamRequestError, fetch_json_with_retry
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-USER_AGENT = "WeatherAwareTruckRouting/1.0 (https://localhost)"
+USER_AGENT = "SpotterTruckRouting/1.0"
 TIMEOUT_SECONDS = 15.0
 CACHE_TTL_SECONDS = 1800  # 30 minutes
 MAX_BATCH_COORDS = 50
 MAX_FORECAST_DAYS = 15
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF_BASE_SECONDS = 0.5
+INTER_BATCH_DELAY_SECONDS = 0.1
+
+logger = logging.getLogger(__name__)
 
 
 class WeatherError(Exception):
@@ -185,8 +193,22 @@ def _query_open_meteo_batch(
     batch: Sequence[tuple[float, float]],
     start_str: str,
     end_str: str,
+    *,
+    client: httpx.Client | None = None,
 ) -> list[dict[str, Any]]:
-    """Query Open-Meteo for up to 50 coordinates and normalize response to a list."""
+    """Query Open-Meteo for up to 50 coordinates with retry and exponential backoff."""
+    if client is None:
+        with httpx.Client(
+            headers={"User-Agent": USER_AGENT},
+            timeout=TIMEOUT_SECONDS,
+        ) as own_client:
+            return _query_open_meteo_batch(
+                batch,
+                start_str=start_str,
+                end_str=end_str,
+                client=own_client,
+            )
+
     params = {
         "latitude": ",".join(f"{lat:.2f}" for lat, _ in batch),
         "longitude": ",".join(f"{lon:.2f}" for _, lon in batch),
@@ -198,16 +220,24 @@ def _query_open_meteo_batch(
         "end_date": end_str,
     }
     try:
-        response = httpx.get(
-            OPEN_METEO_URL,
-            params=params,
-            headers={"User-Agent": USER_AGENT},
-            timeout=TIMEOUT_SECONDS,
+        payload = fetch_json_with_retry(
+            lambda: client.get(
+                OPEN_METEO_URL,
+                params=params,
+                headers={"User-Agent": USER_AGENT},
+                timeout=TIMEOUT_SECONDS,
+            ),
+            service_label="Open-Meteo weather API",
+            url=OPEN_METEO_URL,
+            timeout_seconds=TIMEOUT_SECONDS,
+            max_attempts=MAX_ATTEMPTS,
+            backoff_base_seconds=RETRY_BACKOFF_BASE_SECONDS,
+            sleep_fn=time.sleep,
+            logger=logger,
+            message_keys=("reason", "message", "error", "detail"),
         )
-        response.raise_for_status()
-        payload = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise WeatherError(f"Failed to fetch weather forecast from Open-Meteo: {exc}") from exc
+    except UpstreamRequestError as exc:
+        raise WeatherError(str(exc)) from exc
 
     # Single coordinate returns a JSON object; 2+ coordinates return a JSON list.
     if isinstance(payload, dict):
@@ -252,13 +282,32 @@ def fetch_hourly_forecasts(
         else:
             missed_coords.append(coord)
 
-    for offset in range(0, len(missed_coords), MAX_BATCH_COORDS):
-        batch = missed_coords[offset : offset + MAX_BATCH_COORDS]
-        items = _query_open_meteo_batch(batch, start_str=start_str, end_str=end_str)
-        for coord, item in zip(batch, items):
-            forecast = _extract_hourly_forecast(item)
-            cache.set(_cache_key(coord, start_str, end_str), forecast, timeout=CACHE_TTL_SECONDS)
-            forecasts[coord] = forecast
+    if missed_coords:
+        batches = [
+            missed_coords[offset : offset + MAX_BATCH_COORDS]
+            for offset in range(0, len(missed_coords), MAX_BATCH_COORDS)
+        ]
+        with httpx.Client(
+            headers={"User-Agent": USER_AGENT},
+            timeout=TIMEOUT_SECONDS,
+        ) as client:
+            for batch_idx, batch in enumerate(batches):
+                if batch_idx > 0:
+                    time.sleep(INTER_BATCH_DELAY_SECONDS)
+                items = _query_open_meteo_batch(
+                    batch,
+                    start_str=start_str,
+                    end_str=end_str,
+                    client=client,
+                )
+                for coord, item in zip(batch, items):
+                    forecast = _extract_hourly_forecast(item)
+                    cache.set(
+                        _cache_key(coord, start_str, end_str),
+                        forecast,
+                        timeout=CACHE_TTL_SECONDS,
+                    )
+                    forecasts[coord] = forecast
 
     return forecasts
 
