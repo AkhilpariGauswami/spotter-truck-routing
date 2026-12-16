@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 import os
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -25,20 +26,27 @@ load_dotenv(BASE_DIR.parent / '.env')
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get(
-    'DJANGO_SECRET_KEY',
-    'django-insecure-jv2fsstrk8a5@9u73br7j@if3m@_7j$1vhb2ic%4kl9y1s$c4y',
-)
-
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.environ.get('DJANGO_DEBUG', 'True').lower() in ('1', 'true', 'yes')
+DEBUG = os.getenv('DEBUG', os.getenv('DJANGO_DEBUG', 'True')).strip().lower() == 'true'
+
+# SECURITY WARNING: keep the secret key used in production secret!
+SECRET_KEY = os.getenv('SECRET_KEY') or os.getenv('DJANGO_SECRET_KEY')
+if not SECRET_KEY:
+    if DEBUG:
+        SECRET_KEY = 'django-insecure-jv2fsstrk8a5@9u73br7j@if3m@_7j$1vhb2ic%4kl9y1s$c4y'
+    else:
+        raise ImproperlyConfigured(
+            'SECRET_KEY environment variable must be set when DEBUG is False.'
+        )
 
 ALLOWED_HOSTS = [
     host.strip()
-    for host in os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+    for host in os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
     if host.strip()
 ]
+_render_hostname = os.getenv('RENDER_EXTERNAL_HOSTNAME', '').strip()
+if _render_hostname and _render_hostname not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_render_hostname)
 
 
 # Application definition
@@ -132,6 +140,7 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
 STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -146,17 +155,74 @@ CACHES = {
 }
 
 CORS_ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.environ.get(
+    origin.strip().rstrip('/')
+    for origin in os.getenv(
         'CORS_ALLOWED_ORIGINS',
         'http://localhost:5173,http://127.0.0.1:5173',
     ).split(',')
-    if origin.strip()
+    if origin.strip().rstrip('/')
 ]
 
+
+def _build_csrf_trusted_origins(
+    cors_origins: list[str],
+    allowed_hosts: list[str],
+) -> list[str]:
+    """Derive CSRF_TRUSTED_ORIGINS from env, CORS origins, and Render domains."""
+    origins: list[str] = []
+
+    def add_origin(raw: str) -> None:
+        cleaned = raw.strip().rstrip('/')
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+
+    for raw in os.getenv('CSRF_TRUSTED_ORIGINS', '').split(','):
+        add_origin(raw)
+
+    for origin in cors_origins:
+        add_origin(origin)
+
+    render_url = os.getenv('RENDER_EXTERNAL_URL', '').strip().rstrip('/')
+    if render_url:
+        add_origin(render_url)
+
+    for env_var in ('RENDER_EXTERNAL_HOSTNAME', 'RENDER_DOMAIN'):
+        host = os.getenv(env_var, '').strip().rstrip('/')
+        if host:
+            if host.startswith(('http://', 'https://')):
+                add_origin(host)
+            elif host.startswith('.'):
+                add_origin(f'https://*{host}')
+            else:
+                add_origin(f'https://{host}')
+
+    for host in allowed_hosts:
+        if host.endswith('.onrender.com'):
+            if host.startswith('.'):
+                add_origin(f'https://*{host}')
+            else:
+                add_origin(f'https://{host}')
+
+    return origins
+
+
+CSRF_TRUSTED_ORIGINS = _build_csrf_trusted_origins(
+    CORS_ALLOWED_ORIGINS,
+    ALLOWED_HOSTS,
+)
+
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+
 REST_FRAMEWORK = {
-    'DEFAULT_RENDERER_CLASSES': [
-        'rest_framework.renderers.JSONRenderer',
-        'rest_framework.renderers.BrowsableAPIRenderer',
-    ],
+    'DEFAULT_RENDERER_CLASSES': (
+        [
+            'rest_framework.renderers.JSONRenderer',
+            'rest_framework.renderers.BrowsableAPIRenderer',
+        ]
+        if DEBUG
+        else ['rest_framework.renderers.JSONRenderer']
+    ),
 }

@@ -109,10 +109,12 @@ export default function RouteSummaryList({
         {routes.map((route) => {
           const summary = route.risk_summary || {};
           const isSelected = route.route_id === selectedRouteId;
-          const isRecommended = Boolean(
-            summary.is_recommended ?? summary.recommended
-          );
           const hasNoTravel = Boolean(summary.has_no_travel);
+          const isRecommended =
+            !allRoutesUnsafe &&
+            !hasNoTravel &&
+            Boolean(summary.is_recommended ?? summary.recommended);
+          const distanceMiles = Number(route.distance_miles || 0);
           const maxRisk = getRouteMaxRisk(route);
           const maxRiskStyle = getRiskStyle(maxRisk);
           const avgScore = getRouteAvgScore(route);
@@ -176,9 +178,9 @@ export default function RouteSummaryList({
                     Distance
                   </div>
                   <div className="font-semibold tabular-nums text-slate-800">
-                    {route.distance_miles >= 100
-                      ? `${Math.round(route.distance_miles).toLocaleString()} mi`
-                      : `${route.distance_miles.toFixed(1)} mi`}
+                    {distanceMiles >= 100
+                      ? `${Math.round(distanceMiles).toLocaleString()} mi`
+                      : `${distanceMiles.toFixed(1)} mi`}
                   </div>
                 </div>
                 <div>

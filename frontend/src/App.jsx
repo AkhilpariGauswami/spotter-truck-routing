@@ -16,6 +16,7 @@ export default function App() {
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [isPlayingHeatmap, setIsPlayingHeatmap] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [showColdStartHint, setShowColdStartHint] = useState(false);
   const [errorMessage, setErrorMessage] = useState(null);
 
   const selectedRoute = useMemo(() => {
@@ -28,8 +29,13 @@ export default function App() {
 
   const handleAnalyze = useCallback(async (payload) => {
     setIsLoading(true);
+    setShowColdStartHint(false);
     setErrorMessage(null);
     setIsPlayingHeatmap(false);
+
+    const slowTimer = setTimeout(() => {
+      setShowColdStartHint(true);
+    }, 5000);
 
     try {
       const data = await analyzeRoutes(payload);
@@ -46,6 +52,8 @@ export default function App() {
         err?.message || "Failed to analyze routes. Please try again."
       );
     } finally {
+      clearTimeout(slowTimer);
+      setShowColdStartHint(false);
       setIsLoading(false);
     }
   }, []);
@@ -90,7 +98,7 @@ export default function App() {
 
           {analysisResult ? (
             <span className="rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700">
-              {Math.round(analysisResult.load_weight_lbs).toLocaleString()} lb
+              {Math.round(Number(analysisResult.load_weight_lbs) || 0).toLocaleString()} lb
             </span>
           ) : null}
         </header>
@@ -100,6 +108,7 @@ export default function App() {
           <TripForm
             onAnalyze={handleAnalyze}
             isLoading={isLoading}
+            showColdStartHint={showColdStartHint}
             errorMessage={errorMessage}
             onDismissError={() => setErrorMessage(null)}
           />

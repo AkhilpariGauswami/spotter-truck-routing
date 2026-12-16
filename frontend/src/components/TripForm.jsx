@@ -291,6 +291,7 @@ function LocationAutocompleteField({
 export default function TripForm({
   onAnalyze,
   isLoading,
+  showColdStartHint = false,
   errorMessage,
   onDismissError,
 }) {
@@ -357,6 +358,20 @@ export default function TripForm({
 
     if (!departureLocal) {
       setLocalValidationError("Please choose a departure date and time.");
+      return;
+    }
+
+    const parsedDeparture = new Date(departureLocal);
+    if (Number.isNaN(parsedDeparture.getTime())) {
+      setLocalValidationError("Please enter a valid departure date and time.");
+      return;
+    }
+
+    const maxForecastTimeMs = Date.now() + 15 * 24 * 60 * 60 * 1000;
+    if (parsedDeparture.getTime() > maxForecastTimeMs) {
+      setLocalValidationError(
+        "Departure date is out of range — weather forecasts are only available up to 15 days ahead."
+      );
       return;
     }
 
@@ -594,23 +609,35 @@ export default function TripForm({
       ) : null}
 
       {/* Submit */}
-      <button
-        type="submit"
-        disabled={isLoading}
-        className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-slate-800 focus:ring-2 focus:ring-slate-900/20 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-400"
-      >
-        {isLoading ? (
-          <>
-            <Loader2 className="h-4 w-4 animate-spin" />
-            Analyzing 3 Corridors & Weather…
-          </>
-        ) : (
-          <>
-            <Route className="h-4 w-4" />
-            Analyze Routes
-          </>
-        )}
-      </button>
+      <div className="space-y-2">
+        <button
+          type="submit"
+          disabled={isLoading}
+          className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-slate-800 focus:ring-2 focus:ring-slate-900/20 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-400"
+        >
+          {isLoading ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Analyzing 3 Corridors & Weather…
+            </>
+          ) : (
+            <>
+              <Route className="h-4 w-4" />
+              Analyze Routes
+            </>
+          )}
+        </button>
+
+        {isLoading && showColdStartHint ? (
+          <p
+            role="status"
+            aria-live="polite"
+            className="text-center text-[11px] leading-snug text-slate-500"
+          >
+            Waking up free-tier backend server — first request may take ~30s...
+          </p>
+        ) : null}
+      </div>
     </form>
   );
 }

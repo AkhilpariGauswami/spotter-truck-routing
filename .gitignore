@@ -57,3 +57,6 @@ dist-ssr/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Scratch / API dumps
+response.json

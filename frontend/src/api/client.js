@@ -1,6 +1,10 @@
+const RAW_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").trim();
+
 export const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000"
+  RAW_API_BASE_URL || "http://127.0.0.1:8000"
 ).replace(/\/+$/, "");
+
+export const ANALYZE_TIMEOUT_MS = 60000;
 
 export class ApiError extends Error {
   constructor(message, status = 0, payload = null) {
@@ -90,14 +94,20 @@ async function requestJson(path, { method = "GET", body, signal } = {}) {
   if (contentType.includes("application/json")) {
     try {
       payload = await response.json();
-    } catch {
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        throw err;
+      }
       payload = null;
     }
   } else {
     try {
       const text = await response.text();
       payload = text ? { detail: text.slice(0, 240) } : null;
-    } catch {
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        throw err;
+      }
       payload = null;
     }
   }
@@ -130,9 +140,45 @@ export async function geocodeLocations(query, signal) {
 }
 
 export async function analyzeRoutes(payload, signal) {
-  return requestJson("/api/routes/analyze/", {
-    method: "POST",
-    body: payload,
-    signal,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, ANALYZE_TIMEOUT_MS);
+
+  try {
+    return await requestJson("/api/routes/analyze/", {
+      method: "POST",
+      body: payload,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError" && timedOut) {
+      throw new ApiError(
+        "Request timed out after 60 seconds while waiting for the backend server. Please try again.",
+        408,
+        null
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }

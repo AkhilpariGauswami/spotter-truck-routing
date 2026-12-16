@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: weather-aware-truck-routing-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    # Single worker with 4 threads keeps LocMemCache shared across requests on 512 MB free tier
+    startCommand: gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    healthCheckPath: /api/health/
+    envVars:
+      - key: DEBUG
+        value: "False"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ALLOWED_HOSTS
+        value: ".onrender.com,localhost,127.0.0.1"
+      # Append your deployed Vercel origin (e.g. https://your-app.vercel.app) after deploy
+      - key: CORS_ALLOWED_ORIGINS
+        value: "http://localhost:5173,http://127.0.0.1:5173"
