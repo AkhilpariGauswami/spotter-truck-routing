@@ -104,24 +104,21 @@ class ApiEndpointsTests(TestCase):
         bad = self.client.get("/api/geocode/")
         self.assertEqual(bad.status_code, 400)
 
-        photon_resp = MagicMock()
-        photon_resp.raise_for_status.return_value = None
-        photon_resp.json.return_value = {
-            "type": "FeatureCollection",
-            "features": [
+        om_resp = MagicMock()
+        om_resp.status_code = 200
+        om_resp.raise_for_status.return_value = None
+        om_resp.json.return_value = {
+            "results": [
                 {
-                    "type": "Feature",
-                    "geometry": {"type": "Point", "coordinates": [-87.6298, 41.8781]},
-                    "properties": {
-                        "name": "Chicago",
-                        "city": "Chicago",
-                        "state": "Illinois",
-                        "country": "United States",
-                    },
+                    "name": "Chicago",
+                    "latitude": 41.8781,
+                    "longitude": -87.6298,
+                    "admin1": "Illinois",
+                    "country": "United States",
                 }
-            ],
+            ]
         }
-        mock_get.return_value = photon_resp
+        mock_get.return_value = om_resp
 
         response = self.client.get("/api/geocode/", {"q": "Chicago"})
         self.assertEqual(response.status_code, 200)
@@ -141,6 +138,81 @@ class ApiEndpointsTests(TestCase):
         cached = self.client.get("/api/geocode/", {"q": "Chicago"})
         self.assertEqual(cached.status_code, 200)
         self.assertEqual(mock_get.call_count, 1)
+
+    @patch("routing.services.geocoding.httpx.get")
+    def test_geocode_empty_results_on_typo_returns_200(
+        self, mock_get: MagicMock
+    ) -> None:
+        empty_resp = MagicMock()
+        empty_resp.status_code = 200
+        empty_resp.raise_for_status.return_value = None
+        empty_resp.json.return_value = {"generationtime_ms": 0.04}
+        mock_get.return_value = empty_resp
+
+        response = self.client.get("/api/geocode/", {"q": "dever"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"results": []})
+        self.assertEqual(mock_get.call_count, 1)
+
+    @patch("routing.services.geocoding.httpx.get")
+    def test_geocode_fallback_when_provider_returns_403(
+        self, mock_get: MagicMock
+    ) -> None:
+        def dispatch(url: str, **kwargs):
+            if "geocoding-api.open-meteo.com" in url:
+                raise httpx.ConnectTimeout("Open-Meteo unreachable")
+            if "photon.komoot.io" in url:
+                req = httpx.Request("GET", url)
+                resp = httpx.Response(403, request=req)
+                raise httpx.HTTPStatusError("403 Forbidden", request=req, response=resp)
+            if "nominatim.openstreetmap.org" in url:
+                nom_resp = MagicMock()
+                nom_resp.status_code = 200
+                nom_resp.raise_for_status.return_value = None
+                nom_resp.json.return_value = [
+                    {
+                        "lat": "39.7392",
+                        "lon": "-104.9903",
+                        "display_name": "Denver, Colorado, United States",
+                    }
+                ]
+                return nom_resp
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_get.side_effect = dispatch
+
+        response = self.client.get("/api/geocode/", {"q": "Denver"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "results": [
+                    {
+                        "label": "Denver, Colorado, United States",
+                        "lat": 39.7392,
+                        "lon": -104.9903,
+                    }
+                ]
+            },
+        )
+
+    @patch("routing.services.geocoding.httpx.get")
+    def test_geocode_returns_502_only_when_all_providers_fail(
+        self, mock_get: MagicMock
+    ) -> None:
+        def dispatch(url: str, **kwargs):
+            req = httpx.Request("GET", url)
+            status_code = 403 if "photon.komoot.io" in url else 503
+            resp = httpx.Response(status_code, request=req)
+            raise httpx.HTTPStatusError(
+                f"HTTP {status_code}", request=req, response=resp
+            )
+
+        mock_get.side_effect = dispatch
+
+        response = self.client.get("/api/geocode/", {"q": "Chicago"})
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("detail", response.json())
 
     @patch("httpx.get")
     def test_analyze_routes_with_coords_and_validation(
@@ -214,24 +286,26 @@ class ApiEndpointsTests(TestCase):
         chi_resp = MagicMock()
         chi_resp.raise_for_status.return_value = None
         chi_resp.json.return_value = {
-            "type": "FeatureCollection",
-            "features": [
+            "results": [
                 {
-                    "geometry": {"type": "Point", "coordinates": [-87.6298, 41.8781]},
-                    "properties": {"name": "Chicago", "state": "Illinois"},
+                    "name": "Chicago",
+                    "latitude": 41.8781,
+                    "longitude": -87.6298,
+                    "admin1": "Illinois",
                 }
-            ],
+            ]
         }
         dsm_resp = MagicMock()
         dsm_resp.raise_for_status.return_value = None
         dsm_resp.json.return_value = {
-            "type": "FeatureCollection",
-            "features": [
+            "results": [
                 {
-                    "geometry": {"type": "Point", "coordinates": [-93.6250, 41.5868]},
-                    "properties": {"name": "Des Moines", "state": "Iowa"},
+                    "name": "Des Moines",
+                    "latitude": 41.5868,
+                    "longitude": -93.6250,
+                    "admin1": "Iowa",
                 }
-            ],
+            ]
         }
 
         osrm_resp = MagicMock()
@@ -278,8 +352,8 @@ class ApiEndpointsTests(TestCase):
         }
 
         def dispatch(url: str, **kwargs):
-            if "photon.komoot.io" in url:
-                q = kwargs["params"]["q"]
+            if "geocoding-api.open-meteo.com" in url:
+                q = kwargs["params"]["name"]
                 return chi_resp if "Chicago" in q else dsm_resp
             if "open-meteo.com" in url:
                 lat_count = len(kwargs["params"]["latitude"].split(","))
