@@ -80,6 +80,7 @@ def fetch_json_with_retry(
     sleep_fn: Callable[[float], Any],
     logger: logging.Logger,
     message_keys: Sequence[str] = ("message", "reason", "error", "detail"),
+    should_retry_http_error: Callable[[int | None, str, Any], bool] | None = None,
 ) -> Any:
     """Execute an HTTP GET call and parse JSON with backoff on transient failures."""
     attempts = max(1, max_attempts)
@@ -120,7 +121,12 @@ def fetch_json_with_retry(
             status_code, detail = format_upstream_http_detail(
                 exc.response, message_keys=message_keys
             )
-            if status_code in RETRYABLE_STATUS_CODES:
+            is_retryable_status = status_code in RETRYABLE_STATUS_CODES
+            allow_retry = is_retryable_status and (
+                should_retry_http_error is None
+                or should_retry_http_error(status_code, detail, exc.response)
+            )
+            if allow_retry:
                 if attempt < attempts - 1:
                     delay = backoff_base_seconds * (2**attempt)
                     logger.warning(
@@ -139,7 +145,7 @@ def fetch_json_with_retry(
                 ) from exc
             raise UpstreamRequestError(
                 f"{service_label} failed: {detail}",
-                is_transient=False,
+                is_transient=is_retryable_status,
             ) from exc
         except (httpx.HTTPError, ValueError) as exc:
             detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__

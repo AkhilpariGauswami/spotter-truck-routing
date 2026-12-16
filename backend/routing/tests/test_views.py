@@ -399,7 +399,7 @@ class ApiEndpointsTests(TestCase):
     @patch("routing.services.weather.time.sleep")
     @patch("routing.services.weather.httpx.Client")
     @patch("httpx.get")
-    def test_analyze_routes_returns_503_with_upstream_detail_on_open_meteo_failure(
+    def test_analyze_routes_returns_503_with_upstream_detail_on_open_meteo_and_fallback_failure(
         self,
         mock_httpx_get: MagicMock,
         mock_weather_client: MagicMock,
@@ -408,8 +408,8 @@ class ApiEndpointsTests(TestCase):
         osrm_resp = _osrm_three_routes_mock()
 
         def dispatch_timeout(url: str, **kwargs):
-            if "open-meteo.com" in url:
-                raise httpx.ConnectTimeout("Open-Meteo unreachable")
+            if "open-meteo.com" in url or "api.met.no" in url:
+                raise httpx.ConnectTimeout("Weather upstream unreachable")
             return osrm_resp
 
         self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch_timeout)
@@ -425,7 +425,7 @@ class ApiEndpointsTests(TestCase):
         self.assertEqual(response.status_code, 503)
         detail = response.json()["detail"]
         self.assertIn("ConnectTimeout", detail)
-        self.assertIn("Open-Meteo unreachable", detail)
+        self.assertIn("Weather upstream unreachable", detail)
 
         cache.clear()
 
@@ -438,6 +438,10 @@ class ApiEndpointsTests(TestCase):
                     request=req,
                 )
                 raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+            if "api.met.no" in url:
+                req = httpx.Request("GET", url)
+                resp = httpx.Response(503, request=req)
+                raise httpx.HTTPStatusError("503 Service Unavailable", request=req, response=resp)
             return osrm_resp
 
         self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch_429)
@@ -447,6 +451,72 @@ class ApiEndpointsTests(TestCase):
         self.assertIn("429", rate_detail)
         self.assertIn("Too Many Requests", rate_detail)
         self.assertIn("Minutely API request limit exceeded", rate_detail)
+        self.assertIn("503", rate_detail)
+
+    @patch("routing.services.weather.time.sleep")
+    @patch("routing.services.weather.httpx.Client")
+    @patch("httpx.get")
+    def test_analyze_routes_succeeds_with_met_no_fallback_on_open_meteo_429_daily_limit(
+        self,
+        mock_httpx_get: MagicMock,
+        mock_weather_client: MagicMock,
+        mock_sleep: MagicMock,
+    ) -> None:
+        osrm_resp = _osrm_three_routes_mock()
+        met_timeseries = [
+            {
+                "time": (self.base_dt + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "data": {
+                    "instant": {
+                        "details": {"air_temperature": 5.0, "wind_speed": 4.0}
+                    },
+                    "next_1_hours": {
+                        "details": {"precipitation_amount": 0.0}
+                    },
+                },
+            }
+            for h in range(56)
+        ]
+
+        def dispatch(url: str, **kwargs):
+            if "open-meteo.com" in url:
+                req = httpx.Request("GET", url)
+                resp = httpx.Response(
+                    429,
+                    json={"error": True, "reason": "Daily API request limit exceeded"},
+                    request=req,
+                )
+                raise httpx.HTTPStatusError("429", request=req, response=resp)
+            if "api.met.no" in url:
+                resp = MagicMock()
+                resp.status_code = 200
+                resp.raise_for_status.return_value = None
+                resp.json.return_value = {
+                    "type": "Feature",
+                    "properties": {"timeseries": met_timeseries},
+                }
+                return resp
+            return osrm_resp
+
+        self._wire_http_dispatch(mock_httpx_get, mock_weather_client, dispatch)
+
+        response = self.client.post(
+            "/api/routes/analyze/",
+            {
+                "origin_coords": {"lat": 41.8781, "lon": -87.6298},
+                "destination_coords": {"lat": 41.5, "lon": -89.0},
+                "departure_time": "2026-12-15T14:00:00Z",
+                "load_weight_lbs": 30000,
+                "sample_interval_miles": 50,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        mock_sleep.assert_not_called()
+        body = response.json()
+        self.assertEqual(len(body["routes"]), 3)
+        self.assertEqual(len(body["heatmap"]["hours"]), 48)
+        self.assertEqual(body["routes"][0]["checkpoints"][0]["weather"]["source"], "met.no")
 
     @patch("routing.services.routing_api.time.sleep")
     @patch("routing.services.weather.httpx.Client")
